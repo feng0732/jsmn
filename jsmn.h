@@ -84,6 +84,8 @@ typedef struct jsmn_parser {
   unsigned int pos;     /* offset in the JSON string */
   unsigned int toknext; /* next token to allocate */
   int toksuper;         /* superior token node, e.g. parent object or array */
+  int tokstart;         /* offset of an unfinished string, -1 if none */
+  int tokopen;          /* number of opened objects/arrays not closed yet */
 } jsmn_parser;
 
 /**
@@ -189,28 +191,39 @@ found:
 
 /**
  * Fills next token with JSON string.
+ *
+ * The parser is resumable: when the buffer ends before the closing quote,
+ * JSMN_ERROR_PART is returned and parser->pos is left at a position from
+ * which scanning can safely continue once more data is supplied. An escape
+ * sequence is never consumed partially, so a chunk boundary inside "\X" or
+ * "\uXXXX" simply re-scans that sequence on the next call.
  */
 static int jsmn_parse_string(jsmn_parser *parser, const char *js,
                              const size_t len, jsmntok_t *tokens,
                              const size_t num_tokens) {
   jsmntok_t *token;
+  int start;
 
-  int start = parser->pos;
-  
-  /* Skip starting quote */
-  parser->pos++;
-  
+  if (parser->tokstart == -1) {
+    /* New string: remember where it starts and skip the starting quote */
+    parser->tokstart = parser->pos;
+    parser->pos++;
+  }
+  start = parser->tokstart;
+
   for (; parser->pos < len && js[parser->pos] != '\0'; parser->pos++) {
     char c = js[parser->pos];
 
     /* Quote: end of string */
     if (c == '\"') {
+      parser->tokstart = -1;
       if (tokens == NULL) {
         return 0;
       }
       token = jsmn_alloc_token(parser, tokens, num_tokens);
       if (token == NULL) {
         parser->pos = start;
+        parser->tokstart = -1;
         return JSMN_ERROR_NOMEM;
       }
       jsmn_fill_token(token, JSMN_STRING, start + 1, parser->pos);
@@ -221,8 +234,13 @@ static int jsmn_parse_string(jsmn_parser *parser, const char *js,
     }
 
     /* Backslash: Quoted symbol expected */
-    if (c == '\\' && parser->pos + 1 < len) {
+    if (c == '\\') {
       int i;
+      int esc = parser->pos;
+      /* The escape sequence may be incomplete: wait for more data */
+      if (parser->pos + 1 >= len) {
+        break;
+      }
       parser->pos++;
       switch (js[parser->pos]) {
       /* Allowed escaped symbols */
@@ -245,20 +263,31 @@ static int jsmn_parse_string(jsmn_parser *parser, const char *js,
                 (js[parser->pos] >= 65 && js[parser->pos] <= 70) ||   /* A-F */
                 (js[parser->pos] >= 97 && js[parser->pos] <= 102))) { /* a-f */
             parser->pos = start;
+            parser->tokstart = -1;
             return JSMN_ERROR_INVAL;
           }
           parser->pos++;
+        }
+        if (i < 4) {
+          /* Incomplete \uXXXX escape: wait for more data, re-scanning the
+           * whole sequence from the backslash on the next call */
+          parser->pos = esc;
+          goto partial;
         }
         parser->pos--;
         break;
       /* Unexpected symbol */
       default:
         parser->pos = start;
+        parser->tokstart = -1;
         return JSMN_ERROR_INVAL;
       }
     }
   }
-  parser->pos = start;
+partial:
+  /* The string did not fit into the buffer: keep parser->pos and
+   * parser->tokstart so that parsing resumes where it stopped instead of
+   * re-scanning the whole string on every continuation call */
   return JSMN_ERROR_PART;
 }
 
@@ -268,9 +297,25 @@ static int jsmn_parse_string(jsmn_parser *parser, const char *js,
 JSMN_API int jsmn_parse(jsmn_parser *parser, const char *js, const size_t len,
                         jsmntok_t *tokens, const unsigned int num_tokens) {
   int r;
+#ifndef JSMN_PARENT_LINKS
   int i;
+#endif
   jsmntok_t *token;
   int count = parser->toknext;
+
+  /* A string did not fit into the previous buffer: resume scanning it from
+   * where the parser stopped instead of re-reading it from the beginning */
+  if (parser->tokstart != -1) {
+    r = jsmn_parse_string(parser, js, len, tokens, num_tokens);
+    if (r < 0) {
+      return r;
+    }
+    count++;
+    if (parser->toksuper != -1 && tokens != NULL) {
+      tokens[parser->toksuper].size++;
+    }
+    parser->pos++;
+  }
 
   for (; parser->pos < len && js[parser->pos] != '\0'; parser->pos++) {
     char c;
@@ -303,6 +348,7 @@ JSMN_API int jsmn_parse(jsmn_parser *parser, const char *js, const size_t len,
       }
       token->type = (c == '{' ? JSMN_OBJECT : JSMN_ARRAY);
       token->start = parser->pos;
+      parser->tokopen++;
       parser->toksuper = parser->toknext - 1;
       break;
     case '}':
@@ -322,6 +368,7 @@ JSMN_API int jsmn_parse(jsmn_parser *parser, const char *js, const size_t len,
             return JSMN_ERROR_INVAL;
           }
           token->end = parser->pos + 1;
+          parser->tokopen--;
           parser->toksuper = token->parent;
           break;
         }
@@ -342,6 +389,7 @@ JSMN_API int jsmn_parse(jsmn_parser *parser, const char *js, const size_t len,
           }
           parser->toksuper = -1;
           token->end = parser->pos + 1;
+          parser->tokopen--;
           break;
         }
       }
@@ -440,13 +488,9 @@ JSMN_API int jsmn_parse(jsmn_parser *parser, const char *js, const size_t len,
     }
   }
 
-  if (tokens != NULL) {
-    for (i = parser->toknext - 1; i >= 0; i--) {
-      /* Unmatched opened object or array */
-      if (tokens[i].start != -1 && tokens[i].end == -1) {
-        return JSMN_ERROR_PART;
-      }
-    }
+  if (tokens != NULL && parser->tokopen > 0) {
+    /* Unmatched opened object or array */
+    return JSMN_ERROR_PART;
   }
 
   return count;
@@ -460,6 +504,8 @@ JSMN_API void jsmn_init(jsmn_parser *parser) {
   parser->pos = 0;
   parser->toknext = 0;
   parser->toksuper = -1;
+  parser->tokstart = -1;
+  parser->tokopen = 0;
 }
 
 #endif /* JSMN_HEADER */
