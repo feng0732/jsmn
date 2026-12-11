@@ -129,6 +129,35 @@ static void jsmn_fill_token(jsmntok_t *token, const jsmntype_t type,
   token->size = 0;
 }
 
+#ifndef JSMN_STRICT
+/**
+ * Returns non-zero if the token currently being parsed belongs to an object or
+ * array that has not been closed yet.
+ */
+static int jsmn_inside_container(const jsmn_parser *parser,
+                                 const jsmntok_t *tokens) {
+#ifdef JSMN_PARENT_LINKS
+  int i = parser->toksuper;
+  while (i >= 0) {
+    if (tokens[i].type == JSMN_OBJECT || tokens[i].type == JSMN_ARRAY) {
+      return 1;
+    }
+    i = tokens[i].parent;
+  }
+  return 0;
+#else
+  int i;
+  for (i = (int)parser->toknext - 1; i >= 0; i--) {
+    if (tokens[i].start != -1 && tokens[i].end == -1 &&
+        (tokens[i].type == JSMN_OBJECT || tokens[i].type == JSMN_ARRAY)) {
+      return 1;
+    }
+  }
+  return 0;
+#endif
+}
+#endif /* !JSMN_STRICT */
+
 /**
  * Fills next available token with JSON primitive.
  */
@@ -167,6 +196,17 @@ static int jsmn_parse_primitive(jsmn_parser *parser, const char *js,
   /* In strict mode primitive must be followed by a comma/object/array */
   parser->pos = start;
   return JSMN_ERROR_PART;
+#else
+  /*
+   * The buffer ended without a delimiter. Inside an unclosed object or array
+   * this primitive is merely incomplete (more bytes are expected), so it must
+   * not be emitted yet. At the top level a lone primitive is complete, which
+   * keeps "1234" readable in one call.
+   */
+  if (tokens != NULL && jsmn_inside_container(parser, tokens)) {
+    parser->pos = start;
+    return JSMN_ERROR_PART;
+  }
 #endif
 
 found:

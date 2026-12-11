@@ -119,7 +119,6 @@ int test_partial_string(void) {
 }
 
 int test_partial_array(void) {
-#ifdef JSMN_STRICT
   int r;
   unsigned long i;
   jsmn_parser p;
@@ -138,6 +137,52 @@ int test_partial_array(void) {
       check(r == JSMN_ERROR_PART);
     }
   }
+  return 0;
+}
+
+int test_partial_number(void) {
+  int r;
+  unsigned long i;
+  jsmn_parser p;
+  jsmntok_t tok[5];
+  const char *array = "[12]";
+  const char *object = "{\"a\":123}";
+
+  jsmn_init(&p);
+  for (i = 1; i <= strlen(array); i++) {
+    r = jsmn_parse(&p, array, i, tok, sizeof(tok) / sizeof(tok[0]));
+    if (i == strlen(array)) {
+      check(r == 2);
+      check(tokeq(array, tok, 2, JSMN_ARRAY, 0, 4, 1, JSMN_PRIMITIVE, "12"));
+    } else {
+      /* an unfinished number must not become a token of its own */
+      check(r == JSMN_ERROR_PART);
+      check(p.toknext == 1);
+    }
+  }
+
+  jsmn_init(&p);
+  for (i = 1; i <= strlen(object); i++) {
+    r = jsmn_parse(&p, object, i, tok, sizeof(tok) / sizeof(tok[0]));
+    if (i == strlen(object)) {
+      check(r == 3);
+      check(tokeq(object, tok, 3, JSMN_OBJECT, 0, 9, 1, JSMN_STRING, "a", 1,
+                  JSMN_PRIMITIVE, "123"));
+    } else {
+      check(r == JSMN_ERROR_PART);
+      /* only the object and its key may exist so far */
+      check(p.toknext <= 2);
+    }
+  }
+  return 0;
+}
+
+int test_partial_top_level_primitive(void) {
+#ifdef JSMN_STRICT
+  /* strict mode requires a delimiter after a primitive */
+  check(parse("1234", JSMN_ERROR_PART, 1));
+#else
+  check(parse("1234", 1, 1, JSMN_PRIMITIVE, "1234"));
 #endif
   return 0;
 }
@@ -345,6 +390,8 @@ int main(void) {
 
   test(test_partial_string, "test partial JSON string parsing");
   test(test_partial_array, "test partial array reading");
+  test(test_partial_number, "test partial numbers inside containers");
+  test(test_partial_top_level_primitive, "test top level primitives");
   test(test_array_nomem, "test array reading with a smaller number of tokens");
   test(test_unquoted_keys, "test unquoted keys (like in JavaScript)");
   test(test_input_length, "test strings that are not null-terminated");
